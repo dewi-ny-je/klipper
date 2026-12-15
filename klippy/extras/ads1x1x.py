@@ -290,14 +290,18 @@ class ADS1X1X_chip:
         with self._mutex:
             try:
                 self._write_register(ADS1X1X_REG_POINTER['CONFIG'], pin.pcfg)
-                self._reactor.pause(self._reactor.monotonic() + self.delay)
                 start_time = self._reactor.monotonic()
-                while not self.is_ready():
-                    self._reactor.pause(self._reactor.monotonic() + 0.001)
-                    # if we waited twice the expected time, mark this an error
-                    if start_time + self.delay < self._reactor.monotonic():
+                # if we waited twice the expected time, mark this an error
+                timeout = start_time + 2. * self.delay
+                self._reactor.pause(start_time + self.delay)
+                while 1:
+                    eventtime = self._reactor.monotonic()
+                    if self.is_ready():
+                        break
+                    if eventtime > timeout:
                         logging.warning("ADS1X1X: timeout during sampling")
                         return None
+                    self._reactor.pause(eventtime + 0.001)
                 return self._read_register(ADS1X1X_REG_POINTER['CONVERSION'])
             except Exception as e:
                 logging.exception("ADS1X1X: error while sampling: %s" % str(e))
