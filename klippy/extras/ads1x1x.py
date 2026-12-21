@@ -260,7 +260,8 @@ class ADS1X1X_chip:
         for pin in self._pins.values():
             lowest_report_time = min(lowest_report_time, pin.report_time)
 
-        sample_rate = 1 / lowest_report_time * pin_count
+        self.sample_interval = lowest_report_time / pin_count
+        sample_rate = 1 / self.sample_interval
         samples_per_second = ADS111X_SAMPLES_PER_SECOND
         if isADS101X(self.chip):
             samples_per_second = ADS101X_SAMPLES_PER_SECOND
@@ -290,12 +291,11 @@ class ADS1X1X_chip:
         pin = self._pin_list[self._next_pin]
         self._next_pin = (self._next_pin + 1) % len(self._pin_list)
         sample = self._sample(pin)
-        if sample is None:
-            if self._printer.is_shutdown():
-                return self._reactor.NEVER
-            return self._reactor.monotonic() + self.delay
-        pin.process_sample(sample)
-        return self._reactor.NOW
+        if sample is not None:
+            pin.process_sample(sample)
+        elif self._printer.is_shutdown():
+            return self._reactor.NEVER
+        return eventtime + self.sample_interval
 
     def _sample(self, pin):
         try:
