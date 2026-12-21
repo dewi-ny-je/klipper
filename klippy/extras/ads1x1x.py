@@ -201,7 +201,8 @@ class ADS1X1X_chip:
                                             self._handle_connect)
 
         self._pins = {}
-        self._mutex = self._reactor.mutex()
+        self._pin_list = []
+        self._next_pin = 0
 
     def setup_pin(self, pin_type, pin_params):
         pin = pin_params['pin']
@@ -237,6 +238,7 @@ class ADS1X1X_chip:
                     'pin %s for chip %s is used multiple times' \
                         % (pin, self.name))
             self._pins[pin] = pin_obj
+            self._pin_list.append(pin_obj)
 
             return pin_obj
         raise pins.error('Wrong pin or incompatible type: %s with type %s! ' % (
@@ -248,11 +250,9 @@ class ADS1X1X_chip:
             self._i2c.i2c_write([0x06, 0x00, 0x00])
         except Exception:
             logging.exception("ADS1X1X: error while resetting device")
-
-    def is_ready(self):
-        cfg = self._read_register(ADS1X1X_REG_POINTER['CONFIG'])
-        return bool((cfg & ADS1X1X_REG_CONFIG['OS_MASK']) == \
-                    ADS1X1X_OS['OS_IDLE'])
+        if self._pin_list:
+            self._reactor.register_timer(self._sample_event,
+                                         self._reactor.NOW)
 
     def calculate_sample_rate(self):
         pin_count = len(self._pins)
@@ -286,26 +286,37 @@ class ADS1X1X_chip:
 
         self.delay = 1 / float(sample_rate)
 
-    def sample(self, pin):
-        with self._mutex:
-            try:
-                self._write_register(ADS1X1X_REG_POINTER['CONFIG'], pin.pcfg)
-                self._reactor.pause(self._reactor.monotonic() + self.delay)
-                start_time = self._reactor.monotonic()
-                while not self.is_ready():
-                    self._reactor.pause(self._reactor.monotonic() + 0.001)
-                    # if we waited twice the expected time, mark this an error
-                    if start_time + self.delay < self._reactor.monotonic():
-                        logging.warning("ADS1X1X: timeout during sampling")
-                        return None
-                return self._read_register(ADS1X1X_REG_POINTER['CONVERSION'])
-            except Exception as e:
-                logging.exception("ADS1X1X: error while sampling: %s" % str(e))
-                return None
+    def _sample_event(self, eventtime):
+        pin = self._pin_list[self._next_pin]
+        self._next_pin = (self._next_pin + 1) % len(self._pin_list)
+        sample = self._sample(pin)
+        if sample is None:
+            if self._printer.is_shutdown():
+                return self._reactor.NEVER
+            return self._reactor.monotonic() + self.delay
+        pin.process_sample(sample)
+        return self._reactor.NOW
 
-    def _read_register(self, reg):
+    def _sample(self, pin):
+        try:
+            self._write_register(ADS1X1X_REG_POINTER['CONFIG'], pin.pcfg)
+            # Query the status once the conversion should be complete
+            write_time = self.mcu.estimated_print_time(
+                self._reactor.monotonic())
+            minclock = self.mcu.print_time_to_clock(write_time
+                                                    + 1.25 * self.delay)
+            cfg = self._read_register(ADS1X1X_REG_POINTER['CONFIG'], minclock)
+            if (cfg & ADS1X1X_REG_CONFIG['OS_MASK']) != ADS1X1X_OS['OS_IDLE']:
+                logging.info("ADS1X1X: conversion not ready, skipping sample")
+                return None
+            return self._read_register(ADS1X1X_REG_POINTER['CONVERSION'])
+        except Exception as e:
+            logging.exception("ADS1X1X: error while sampling: %s" % str(e))
+            return None
+
+    def _read_register(self, reg, minclock=0):
         # read a single register
-        params = self._i2c.i2c_read([reg], 2)
+        params = self._i2c.i2c_read([reg], 2, minclock=minclock)
         buff = bytearray(params['response'])
         return (buff[0]<<8 | buff[1])
 
@@ -325,51 +336,35 @@ class ADS1X1X_pin:
         self._last_state = (0., 0.)
         self.invalid_count = 0
 
-        self.chip._printer.register_event_handler("klippy:connect", \
-                                                  self._handle_connect)
-
-    def _handle_connect(self):
-        self._reactor = self.chip._printer.get_reactor()
-        self._sample_timer = \
-            self._reactor.register_timer(self._process_sample, \
-                                         self._reactor.NOW)
-
-    def _process_sample(self, eventtime):
-        sample = self.chip.sample(self)
-        if sample is not None:
-            # The sample is encoded in the top 12 or full 16 bits
-            # Value's meaning is defined by ADS1X1X_REG_CONFIG['PGA_MASK']
-            if isADS101X(self.chip.chip):
-                sample >>= 4
-                target_value = sample / ADS101X_RESOLUTION
-            else:
-                target_value = sample / ADS111X_RESOLUTION
-
-            # Thermistors expect a value between 0 and 1 to work. If we use a
-            # PGA with 4.096V but supply only 3.3V, the reference voltage for
-            # voltage divider is only 3.3V, not 4.096V. So we remap the range
-            # from what the PGA allows as range to end up between 0 and 1 for
-            # the thermistor logic to work as expected.
-            target_value = target_value * (ADS1X1X_PGA_VALUE[self.chip.pga] / \
-                                           self.chip.adc_voltage)
-
-            if target_value > self.maxval or target_value < self.minval:
-                self.invalid_count = self.invalid_count + 1
-                logging.warning("ADS1X1X: temperature outside range")
-                self.check_invalid()
-            else:
-                self.invalid_count = 0
-
-            # Publish result
-            systime = self._reactor.monotonic()
-            measured_time = self.chip.mcu.estimated_print_time(systime)
-            self._last_state = (measured_time, target_value)
-            self.callback([(measured_time, target_value)])
+    def process_sample(self, sample):
+        # The sample is encoded in the top 12 or full 16 bits
+        # Value's meaning is defined by ADS1X1X_REG_CONFIG['PGA_MASK']
+        if isADS101X(self.chip.chip):
+            sample >>= 4
+            target_value = sample / ADS101X_RESOLUTION
         else:
-            self.invalid_count = self.invalid_count + 1
-            self.check_invalid()
+            target_value = sample / ADS111X_RESOLUTION
 
-        return eventtime + self.report_time
+        # Thermistors expect a value between 0 and 1 to work. If we use a
+        # PGA with 4.096V but supply only 3.3V, the reference voltage for
+        # voltage divider is only 3.3V, not 4.096V. So we remap the range
+        # from what the PGA allows as range to end up between 0 and 1 for
+        # the thermistor logic to work as expected.
+        target_value = target_value * (ADS1X1X_PGA_VALUE[self.chip.pga] / \
+                                       self.chip.adc_voltage)
+
+        if target_value > self.maxval or target_value < self.minval:
+            self.invalid_count = self.invalid_count + 1
+            logging.warning("ADS1X1X: temperature outside range")
+            self.check_invalid()
+        else:
+            self.invalid_count = 0
+
+        # Publish result
+        systime = self.chip._reactor.monotonic()
+        measured_time = self.chip.mcu.estimated_print_time(systime)
+        self._last_state = (measured_time, target_value)
+        self.callback([(measured_time, target_value)])
 
     def check_invalid(self):
         if self.invalid_count > self.range_check_count:
