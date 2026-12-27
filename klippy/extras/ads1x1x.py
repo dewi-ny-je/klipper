@@ -167,6 +167,13 @@ ADS1X1_OPERATIONS = {
     'READ_CONVERSION': 1
 }
 
+# Measurement of the supply voltage (see adc_pin)
+SUPPLY_REPORT_TIME = 0.300
+SUPPLY_RANGE_CHECK_COUNT = 4
+# Supply voltage range of the chips according to the datasheets
+SUPPLY_MIN_VOLTAGE = 2.0
+SUPPLY_MAX_VOLTAGE = 5.5
+
 class ADS1X1X_chip:
 
     def __init__(self, config):
@@ -202,6 +209,35 @@ class ADS1X1X_chip:
 
         self._pins = {}
         self._mutex = self._reactor.mutex()
+
+        # Optionally measure the supply voltage on one of the inputs
+        self.supply_pin = None
+        if config.get('adc_pin', None) is not None:
+            adc_pin = config.getchoice('adc_pin',
+                                       ['AIN0', 'AIN1', 'AIN2', 'AIN3'])
+            self._setup_supply_pin(adc_pin)
+
+    def _setup_supply_pin(self, pin):
+        # No sensor value is reported until the supply has been measured
+        self.adc_voltage = None
+        self.supply_pin = self.setup_pin('adc', {'pin': pin})
+        # The supply may exceed the range selected for the sensors, so
+        # always measure it with the widest one
+        self.supply_pin.pcfg &= ~ADS1X1X_REG_CONFIG['PGA_MASK']
+        self.supply_pin.pcfg |= ADS1X1X_PGA['6.144V']
+        self.supply_pin.setup_adc_callback(self._handle_supply)
+        self.supply_pin.setup_adc_sample(
+            SUPPLY_REPORT_TIME, minval=SUPPLY_MIN_VOLTAGE,
+            maxval=SUPPLY_MAX_VOLTAGE,
+            range_check_count=SUPPLY_RANGE_CHECK_COUNT)
+
+    def _handle_supply(self, samples):
+        voltage = samples[-1][1]
+        if voltage < SUPPLY_MIN_VOLTAGE or voltage > SUPPLY_MAX_VOLTAGE:
+            logging.warning("ADS1X1X: %s: ignoring supply voltage of %.3fV"
+                            " measured on adc_pin", self.name, voltage)
+            return
+        self.adc_voltage = voltage
 
     def setup_pin(self, pin_type, pin_params):
         pin = pin_params['pin']
@@ -344,15 +380,26 @@ class ADS1X1X_pin:
             sample -= (sample & 0x8000) << 1
             if self.single_ended:
                 sample = max(0, sample)
-            target_value = sample / ADS111X_RESOLUTION
+            pga = self.pcfg & ADS1X1X_REG_CONFIG['PGA_MASK']
+            voltage = sample * ADS1X1X_PGA_VALUE[pga] / ADS111X_RESOLUTION
 
             # Thermistors expect a value between 0 and 1 to work. If we use a
             # PGA with 4.096V but supply only 3.3V, the reference voltage for
             # voltage divider is only 3.3V, not 4.096V. So we remap the range
             # from what the PGA allows as range to end up between 0 and 1 for
             # the thermistor logic to work as expected.
-            target_value = target_value * (ADS1X1X_PGA_VALUE[self.chip.pga] / \
-                                           self.chip.adc_voltage)
+            if self is self.chip.supply_pin:
+                # Report the supply itself in volts
+                target_value = voltage
+            elif self.chip.adc_voltage is None:
+                # Supply voltage not measured yet
+                return eventtime + self.report_time
+            else:
+                target_value = voltage / self.chip.adc_voltage
+                if self.chip.supply_pin is not None:
+                    # An input at the supply level may read slightly above
+                    # the measured supply due to noise
+                    target_value = min(1., target_value)
 
             if target_value > self.maxval or target_value < self.minval:
                 self.invalid_count = self.invalid_count + 1

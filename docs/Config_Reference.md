@@ -5676,6 +5676,13 @@ chip: ADS1115
 #adc_voltage: 3.3
 #   The supply voltage for the device. This allows additional software scaling
 #   for all values read from the ADC.
+#adc_pin:
+#   An input of this device (AIN0, AIN1, AIN2 or AIN3) that is wired directly
+#   to its supply voltage. If set, the supply voltage is measured on this input
+#   every 0.3 seconds and used instead of adc_voltage, which is then ignored.
+#   The input can not be used for a sensor. The printer shuts down if the
+#   measured voltage stays outside of the 2.0V to 5.5V range supported by the
+#   device. The default is to use the fixed adc_voltage.
 i2c_mcu: host
 i2c_bus: i2c.1
 #address_pin: GND
