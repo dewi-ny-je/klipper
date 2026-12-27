@@ -5682,7 +5682,8 @@ chip: ADS1115
 #   every 0.3 seconds and used instead of adc_voltage, which is then ignored.
 #   The input can not be used for a sensor. The printer shuts down if the
 #   measured voltage stays outside of the 2.0V to 5.5V range supported by the
-#   device. The default is to use the fixed adc_voltage.
+#   device. Only available on ADS1015 and ADS1115. The default is to use the
+#   fixed adc_voltage.
 i2c_mcu: host
 i2c_bus: i2c.1
 #address_pin: GND

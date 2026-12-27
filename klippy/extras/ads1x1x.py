@@ -213,6 +213,11 @@ class ADS1X1X_chip:
         # Optionally measure the supply voltage on one of the inputs
         self.supply_pin = None
         if config.get('adc_pin', None) is not None:
+            # The other chips have a single input and ignore the multiplexer
+            if self.chip not in (ADS1X1X_CHIP_TYPE['ADS1015'],
+                                 ADS1X1X_CHIP_TYPE['ADS1115']):
+                raise config.error(
+                    "ADS1x1x adc_pin requires an ADS1015 or ADS1115")
             adc_pin = config.getchoice('adc_pin',
                                        ['AIN0', 'AIN1', 'AIN2', 'AIN3'])
             self._setup_supply_pin(adc_pin)
