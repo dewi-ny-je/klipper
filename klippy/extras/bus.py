@@ -274,12 +274,14 @@ class MCU_I2C:
             return
         self.i2c_write_cmd.send_wait_ack([self.oid, data],
                                          minclock=minclock, reqclock=reqclock)
-    def i2c_read(self, write, read_len, retry=True):
+    def i2c_read(self, write, read_len, minclock=0, reqclock=0, retry=True):
         if self.async_write_only:
             raise mcu.error("I2C dev is write only")
         if self.i2c_transfer_cmd is not None:
-            return self.i2c_transfer(write, read_len, retry=retry)
+            return self.i2c_transfer(write, read_len, minclock=minclock,
+                                     reqclock=reqclock, retry=retry)
         return self.i2c_read_cmd.send([self.oid, write, read_len],
+                                      minclock=minclock, reqclock=reqclock,
                                       retry=retry)
     def i2c_transfer(self, write, read_len=0, minclock=0, reqclock=0,
                      retry=True):
